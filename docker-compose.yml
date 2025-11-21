@@ -1,0 +1,100 @@
+version: '3.8'
+
+services:
+  # Sample target service to monitor
+  target-service:
+    image: python:3.11-slim
+    container_name: target-service
+    working_dir: /app
+    command: >
+      sh -c "pip install flask && 
+      python -c \"
+      from flask import Flask, jsonify
+      import time
+      import random
+      app = Flask(__name__)
+      failure_count = 0
+      
+      @app.route('/health')
+      def health():
+          global failure_count
+          # Simulate occasional failures for testing
+          failure_count += 1
+          if failure_count % 20 == 0:
+              return jsonify({'status': 'unhealthy'}), 500
+          time.sleep(random.uniform(0.05, 0.2))  # Simulate latency
+          return jsonify({'status': 'healthy'}), 200
+      
+      @app.route('/')
+      def root():
+          return jsonify({'message': 'Target service'}), 200
+      
+      if __name__ == '__main__':
+          app.run(host='0.0.0.0', port=8000)
+      \""
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  # Mock webhook server for testing alerts
+  webhook-server:
+    image: python:3.11-slim
+    container_name: webhook-server
+    working_dir: /app
+    command: >
+      sh -c "pip install flask && 
+      python -c \"
+      from flask import Flask, request, jsonify
+      import json
+      app = Flask(__name__)
+      received_alerts = []
+      
+      @app.route('/webhook', methods=['POST'])
+      def webhook():
+          data = request.get_json()
+          received_alerts.append(data)
+          print(f'Received alert: {json.dumps(data, indent=2)}')
+          return jsonify({'status': 'received'}), 200
+      
+      @app.route('/alerts', methods=['GET'])
+      def get_alerts():
+          return jsonify({'alerts': received_alerts, 'count': len(received_alerts)})
+      
+      @app.route('/')
+      def root():
+          return jsonify({'message': 'Webhook server', 'alerts_received': len(received_alerts)})
+      
+      if __name__ == '__main__':
+          app.run(host='0.0.0.0', port=8080)
+      \""
+    ports:
+      - "8080:8080"
+
+  # Health monitor service
+  monitor:
+    build: .
+    container_name: health-monitor
+    environment:
+      - TARGET_URL=http://target-service:8000/health
+      - POLL_INTERVAL=30
+      - WEBHOOK_URL=http://webhook-server:8080/webhook
+      - SLO_AVAILABILITY_TARGET=0.999
+      - SLO_WINDOW_MINUTES=60
+      - CONTAINER_NAME=target-service
+      - HEALTH_CHECK_TIMEOUT=10
+      - MAX_FAILURES_BEFORE_RESTART=3
+      - LOG_FILE=logs/monitor.log
+      - HEALTH_MONITOR_LOG=logs/health_monitor.log
+    volumes:
+      - ./logs:/app/logs
+      - /var/run/docker.sock:/var/run/docker.sock  # Allow monitor to control Docker
+    depends_on:
+      - target-service
+      - webhook-server
+    restart: unless-stopped
+
